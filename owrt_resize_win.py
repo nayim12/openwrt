@@ -15,6 +15,8 @@ Does what ppp.py + GParted do on Linux, without GParted, losetup or admin rights
        - Wi-Fi on (default): access point on LAN with your SSID / WPA2 password
        - add packages: your own .apk/.ipk files, and/or package names from the
          OpenWrt repository; remove packages (e.g. the stock driver being replaced)
+       - restore from a router backup (.tar.gz): only the LAN and WAN interfaces (and
+         their bridge devices) and the Wi-Fi config; everything else stays stock
      A one-time script (/etc/init.d/owrt-firstboot) does this on the Pi's first boot,
      logs to /root/owrt-firstboot.log, then deletes itself.
   5. Writes <name>_resized_5GB.img.gz next to the input, with the sysupgrade metadata
@@ -27,7 +29,7 @@ Usage:
   python owrt_resize_win.py                          (opens a window)
   python owrt_resize_win.py IMAGE [--size 5G] [--add-pkg FILE ...] [--install "a b"]
                             [--remove "x y"] [--ssid NAME] [--wifi-key PASS]
-                            [--country XX] [--no-wifi] [--no-r8152] [--keep-img] [--no-verify]
+                            [--country XX] [--no-wifi] [--restore-backup FILE] [--no-r8152] [--keep-img] [--no-verify]
 
 Needs Python 3.8+ and WSL with e2fsprogs (Ubuntu has it by default).
 """
@@ -121,6 +123,18 @@ setup_wifi() {
 	touch "$D/wifi.done"
 }
 
+restore_cfg() {
+	[ -f "$D/restore.sh" ] && [ ! -f "$D/restore.done" ] || return 0
+	say "restore: LAN / WAN / Wi-Fi settings from your backup"
+	if sh "$D/restore.sh"; then
+		touch "$D/restore.done"
+		/etc/init.d/network reload; /etc/init.d/firewall reload; wifi reload
+		say "restore: done"
+	else
+		say "restore: FAILED (see messages above)"
+	fi
+}
+
 wait_net() {
 	i=0
 	until $UPDATE >/dev/null 2>&1; do
@@ -164,6 +178,7 @@ setup_pkgs() {
 firstboot() {
 	. "$D/config"
 	say "start"
+	restore_cfg
 	setup_wifi
 	if setup_pkgs; then
 		say "all done; removing the first-boot script"
@@ -460,6 +475,118 @@ def find_r8152(info, work, search_dirs, log):
                       f"or untick the r8152 option.")
 
 
+# ---------------------------------------------------------------- restore LAN / WAN / Wi-Fi from a backup
+
+RESTORE_IFACE_RE = re.compile(r"^(lan|wan)\w*$")       # lan, wan, wan6, wan_6 ... (not WG, wwan, tailscale)
+
+
+def parse_uci(text):
+    """Parse a UCI config file into [{'type', 'name', 'opts': [(kind, key, value)]}]."""
+    import shlex
+    secs = []
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        try:
+            w = shlex.split(line, comments=True)
+        except ValueError:
+            raise ResizeError(f"Can't read this line of the backup config: {raw!r}")
+        if not w:
+            continue
+        if w[0] == "config":
+            secs.append({"type": w[1], "name": w[2] if len(w) > 2 else None, "opts": []})
+        elif w[0] in ("option", "list") and secs and len(w) >= 3:
+            secs[-1]["opts"].append((w[0], w[1], " ".join(w[2:])))
+    return secs
+
+
+def _uci_cmds(pkg, sec):
+    q = sh_quote
+    out = []
+    if sec["name"]:
+        ref = f"{pkg}.{sec['name']}"
+        out += [f"uci -q delete {ref} || true", f"uci set {ref}={sec['type']}"]
+    else:
+        out.append(f"s=$(uci add {pkg} {sec['type']})")
+        ref = f"{pkg}.$s"
+    for kind, k, v in sec["opts"]:
+        out.append(f"uci {'set' if kind == 'option' else 'add_list'} {ref}.{k}={q(v)}")
+    return out
+
+
+def build_restore(backup, log):
+    """Read network + wireless from an OpenWrt backup (.tar.gz) and return (restore.sh text, has_wifi)."""
+    import tarfile
+    try:
+        with tarfile.open(backup, "r:gz") as t:
+            def get(name):
+                try:
+                    return t.extractfile(name).read().decode("utf-8", "replace")
+                except (KeyError, AttributeError):
+                    return None
+            network, wireless = get("etc/config/network"), get("etc/config/wireless")
+    except (OSError, tarfile.TarError) as e:
+        raise ResizeError(f"Can't open the backup {backup}: {e}")
+    if not network and not wireless:
+        raise ResizeError("The backup has no etc/config/network or etc/config/wireless")
+
+    sh = ["#!/bin/sh", "# LAN / WAN / Wi-Fi from your backup (added by owrt_resize_win.py)", "set -e"]
+    ifaces = []
+    if network:
+        secs = parse_uci(network)
+        chosen = [s for s in secs if s["type"] == "interface" and s["name"] and RESTORE_IFACE_RE.match(s["name"])]
+        if not chosen:
+            raise ResizeError("The backup's network config has no lan/wan interface")
+        devs = {dict((k, v) for kind, k, v in s["opts"] if kind == "option").get("device") for s in chosen}
+        dev_secs = [s for s in secs if s["type"] == "device" and
+                    dict((k, v) for kind, k, v in s["opts"] if kind == "option").get("name") in devs]
+        sh.append("# --- network: bridge/devices used by lan/wan")
+        for d in dev_secs:
+            name = dict((k, v) for kind, k, v in d["opts"] if kind == "option")["name"]
+            sh.append(f"for x in $(uci -q show network | sed -n \"s/^network\\.\\([^.=]*\\)=device$/\\1/p\"); do "
+                      f"[ \"$(uci -q get network.$x.name)\" = {sh_quote(name)} ] && uci delete network.$x; done; true")
+            sh += _uci_cmds("network", d)
+        sh.append("# --- network: lan / wan interfaces")
+        for s in chosen:
+            sh += _uci_cmds("network", s)
+            ifaces.append(s["name"])
+        sh.append("uci commit network")
+        sh.append("# --- firewall: put the restored interfaces in the lan / wan zones (rest of firewall untouched)")
+        for n in ifaces:
+            zone = "lan" if n.startswith("lan") else "wan"
+            sh.append(f"z=$(uci -q show firewall | sed -n \"s/^firewall\\.\\([^.=]*\\)\\.name='{zone}'$/\\1/p\" | head -n1); "
+                      f"if [ -n \"$z\" ] && ! uci -q get firewall.$z.network | grep -qw {sh_quote(n)}; then "
+                      f"uci add_list firewall.$z.network={sh_quote(n)}; fi")
+        sh.append("uci commit firewall")
+        for s in chosen:
+            o = dict((k, v) for kind, k, v in s["opts"] if kind == "option")
+            detail = ", ".join(x for x in (
+                o.get("proto"), o.get("device") and f"device {o['device']}",
+                o.get("ipaddr") and f"{o['ipaddr']}/{o.get('netmask', '')}") if x)
+            log(f"Restore network '{s['name']}': {detail}")
+        for d in dev_secs:
+            o = [(k, v) for kind, k, v in d["opts"]]
+            log(f"Restore device {dict(o).get('name')}: ports {' '.join(v for k, v in o if k == 'ports') or '-'}")
+        skipped = [s["name"] for s in secs if s["type"] == "interface" and s["name"] not in ifaces and s["name"] != "loopback"]
+        if skipped:
+            log(f"Not restored (only LAN/WAN/Wi-Fi): {' '.join(skipped)}")
+    if wireless:
+        parse_uci(wireless)                                   # must be readable
+        sh += ["# --- Wi-Fi: whole wireless config from the backup",
+               "cat > /etc/config/wireless <<'OWRT_WIRELESS_EOF'", wireless.rstrip("\n"), "OWRT_WIRELESS_EOF"]
+        for s in parse_uci(wireless):
+            o = dict((k, v) for kind, k, v in s["opts"] if kind == "option")
+            if s["type"] == "wifi-device":
+                log(f"Restore Wi-Fi radio {s['name']}: {o.get('band', '')} channel {o.get('channel', 'auto')}, "
+                    f"country {o.get('country', '-')}" + (", DISABLED" if o.get("disabled") == "1" else ""))
+            elif s["type"] == "wifi-iface":
+                enc = o.get("encryption", "none")
+                log(f"Restore Wi-Fi '{o.get('ssid', '')}' ({o.get('mode', '')}, network {o.get('network', '')}, "
+                    + ("OPEN - no password!" if enc == "none" else enc) + ")")
+    return "\n".join(sh) + "\n", bool(wireless)
+
+
 # ---------------------------------------------------------------- first-boot setup (written into rootfs)
 
 def check_custom(c):
@@ -474,6 +601,9 @@ def check_custom(c):
         if not p.lower().endswith((".apk", ".ipk")):
             raise ResizeError(f"Not an .apk/.ipk package: {p}")
     c["r8152"] = bool(c.get("r8152"))
+    c["restore"] = os.path.abspath(c["restore"]) if c.get("restore") else None
+    if c["restore"] and not os.path.isfile(c["restore"]):
+        raise ResizeError(f"Backup file not found: {c['restore']}")
     c["install"] = pkg_names(c.get("install"))
     c["remove"] = None if c.get("remove") is None else pkg_names(c.get("remove"))
     c["ssid"] = (c.get("ssid") or "").strip()
@@ -486,7 +616,7 @@ def check_custom(c):
             raise ResizeError("Wi-Fi password must be 8-63 characters (or empty for an open network)")
         if c["country"] and not re.fullmatch(r"[A-Z]{2}", c["country"]):
             raise ResizeError("Country must be a 2-letter code like US, GB, DE, SE, BD")
-    if not (c.get("wifi") or c["pkgs"] or c["r8152"] or c["install"] or c["remove"]):
+    if not (c.get("wifi") or c["pkgs"] or c["r8152"] or c["restore"] or c["install"] or c["remove"]):
         return None
     return c
 
@@ -539,7 +669,16 @@ def write_firstboot(e2, work, c, log, search_dirs=()):
         shutil.copyfile(p, os.path.join(stage, "pkgs", safe))
         files.append(safe)
 
-    cfg = (f"WIFI={1 if c.get('wifi') else 0}\nSSID={sh_quote(c['ssid'])}\nKEY={sh_quote(c['key'])}\n"
+    wifi = bool(c.get("wifi"))
+    if c.get("restore"):
+        text, has_wifi = build_restore(c["restore"], log)
+        with open(os.path.join(stage, "restore.sh"), "w", newline="\n") as f:
+            f.write(text)
+        if has_wifi and wifi:
+            log("The backup's Wi-Fi settings replace the Wi-Fi options of this tool")
+            wifi = False
+
+    cfg = (f"WIFI={1 if wifi else 0}\nSSID={sh_quote(c['ssid'])}\nKEY={sh_quote(c['key'])}\n"
            f"COUNTRY={sh_quote(c['country'])}\nREMOVE={sh_quote(' '.join(remove))}\n"
            f"INSTALL={sh_quote(' '.join(c['install']))}\n")
     with open(os.path.join(stage, "config"), "w", newline="\n") as f:
@@ -557,6 +696,8 @@ def write_firstboot(e2, work, c, log, search_dirs=()):
         cmds.append(f"mkdir {d}")
         owned.append((d, 0o40755))
     put("fb/config", FB_DIR + "/config", 0o100600)
+    if c.get("restore"):
+        put("fb/restore.sh", FB_DIR + "/restore.sh", 0o100600)
     for name in files:
         put(f"fb/pkgs/{name}", f"{FB_DIR}/pkgs/{name}", 0o100644)
     put("fb/init", "/etc/init.d/owrt-firstboot", 0o100755)
@@ -849,7 +990,7 @@ def gui():
 
     root = tk.Tk()
     root.title("OpenWrt image resizer (Windows)")
-    root.geometry("960x720")
+    root.geometry("960x780")
     q = queue.Queue()
 
     top = ttk.Frame(root, padding=8)
@@ -912,6 +1053,19 @@ def gui():
     ttk.Label(wf, text="Country:").grid(row=1, column=4, sticky="w", padx=(12, 0))
     ttk.Entry(wf, textvariable=v_cc, width=4).grid(row=1, column=5, padx=4)
 
+    # --- restore from backup
+    rs = ttk.LabelFrame(root, text="Restore LAN / WAN / Wi-Fi from a router backup (.tar.gz, optional)", padding=8)
+    rs.pack(fill="x", padx=8, pady=(0, 4))
+    v_restore = tk.StringVar()
+    ttk.Entry(rs, textvariable=v_restore).grid(row=0, column=0, sticky="we")
+
+    def browse_bk():
+        p = filedialog.askopenfilename(filetypes=[("OpenWrt backup", "*.tar.gz *.tgz"), ("All", "*.*")])
+        if p:
+            v_restore.set(os.path.normpath(p))
+    ttk.Button(rs, text="Browse...", command=browse_bk).grid(row=0, column=1, padx=4)
+    rs.columnconfigure(0, weight=1)
+
     btn = ttk.Button(root, text="Start")
     btn.pack(anchor="e", padx=8)
     txt = scrolledtext.ScrolledText(root, font=("Consolas", 9))
@@ -920,7 +1074,7 @@ def gui():
     def start():
         custom = {"pkgs": list(lst.get(0, "end")), "install": v_install.get(), "r8152": v_r8152.get(),
                   "remove": v_remove.get().strip() or None, "wifi": v_wifi.get(), "ssid": v_ssid.get(),
-                  "key": v_key.get(), "country": v_cc.get()}
+                  "key": v_key.get(), "country": v_cc.get(), "restore": v_restore.get().strip() or None}
         try:
             if not os.path.isfile(v_in.get()):
                 raise ResizeError("Choose an image file first")
@@ -929,7 +1083,7 @@ def gui():
         except ResizeError as e:
             messagebox.showerror("Error", str(e))
             return
-        if v_wifi.get() and not v_key.get() and not messagebox.askyesno(
+        if v_wifi.get() and not v_key.get() and not custom["restore"] and not messagebox.askyesno(
                 "Open Wi-Fi", "No Wi-Fi password: the network will be OPEN (anyone nearby can join).\n\nContinue?"):
             return
         btn.state(["disabled"])
@@ -980,11 +1134,13 @@ def main():
     ap.add_argument("--ssid", default="OpenWrt", help="Wi-Fi name (default OpenWrt)")
     ap.add_argument("--wifi-key", default="", help="Wi-Fi WPA2 password (8-63 chars); empty = open network")
     ap.add_argument("--country", default="", help="Wi-Fi country code, e.g. US, GB, SE")
+    ap.add_argument("--restore-backup", default=None, metavar="FILE",
+                    help="router backup .tar.gz: apply only its LAN, WAN and Wi-Fi settings on first boot")
     ap.add_argument("--keep-img", action="store_true", help="also write the uncompressed .img")
     ap.add_argument("--no-verify", action="store_true", help="skip the final check")
     a = ap.parse_args()
     custom = {"pkgs": a.add_pkg, "install": a.install, "remove": a.remove, "wifi": not a.no_wifi,
-              "r8152": not a.no_r8152,
+              "r8152": not a.no_r8152, "restore": a.restore_backup,
               "ssid": a.ssid, "key": a.wifi_key, "country": a.country}
     try:
         resize_image(a.image, parse_size(a.size), a.keep_img, not a.no_verify, custom=custom)

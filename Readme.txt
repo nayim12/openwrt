@@ -16,9 +16,12 @@ with no GParted and no admin rights. Keeps the disk ID, PARTUUIDs and UUIDs, and
 sysupgrade metadata, so the result can be flashed to an SD card or uploaded in LuCI / sysupgrade.
 The original file is not changed. Output: <name>_resized_5GB.img.gz next to the input.
 
-Optional first-boot setup (done once by the Pi, log in /root/owrt-firstboot.log):
+Optional first-boot setup (done once by the Pi, no internet needed, log in /root/owrt-firstboot.log):
+- Realtek r8152 driver ON by default: the tool reads the firmware's kernel and picks the matching
+  kmod-r8152 from this repo (or a file next to the script), packs it into the firmware and swaps
+  out the stock driver on first boot. A wrong/old driver file is replaced by the matching one.
 - Wi-Fi ON by default (access point on LAN) with your SSID, WPA2 password and country
-- add packages: your own .apk/.ipk files (e.g. kmod-r8152 above) and/or names from the internet
+- add packages: your own .apk/.ipk files and/or names from the internet (names need internet)
 - remove packages (adding kmod-r8152 removes the stock kmod-usb-net-rtl8152 automatically)
 
 Needs: Windows with Python 3.8+ and WSL (Ubuntu): wsl --install
@@ -27,8 +30,14 @@ Download and open the window:
 curl.exe -L -o owrt_resize_win.py https://raw.githubusercontent.com/nayim12/openwrt/main/owrt_resize_win.py
 python owrt_resize_win.py
 
-Or command line, e.g. 25.12.6 image + Realtek r8152 driver + Wi-Fi:
-python owrt_resize_win.py openwrt-25.12.6-bcm27xx-bcm2712-rpi-5-ext4-sysupgrade.img.gz --add-pkg kmod-r8152-6.12.112.2.22.1-r1.apk --ssid MyWifi --wifi-key MyPassword --country SE
+Or command line, e.g. 25.12.6 image + Wi-Fi (r8152 driver is added automatically):
+python owrt_resize_win.py openwrt-25.12.6-bcm27xx-bcm2712-rpi-5-ext4-sysupgrade.img.gz --ssid MyWifi --wifi-key MyPassword --country SE
 
-Other options: --size 8G  --install "pkg1 pkg2"  --remove "pkg"  --no-wifi  --keep-img
+Other options: --size 8G  --add-pkg file.apk  --install "pkg1 pkg2"  --remove "pkg"  --no-r8152  --no-wifi  --keep-img
 Only ext4 images can be grown (not squashfs).
+
+Next OpenWrt release (new kernel): build the driver for it and upload the .apk to this repo,
+e.g.  bash r8152/build.sh 25.12.7  ->  kmod-r8152-<kernel>.2.22.1-r1.apk
+owrt_resize_win.py then finds it by itself. Until then it stops with a clear message
+(it never puts a driver for a different kernel into the firmware).
+Driver builds here now: 25.12.6 (kernel 6.12.112), 25.12.5 (kernel 6.12.94).

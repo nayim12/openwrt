@@ -9,6 +9,9 @@ Does what ppp.py + GParted do on Linux, without GParted, losetup or admin rights
   3. Checks and grows the ext4 filesystem with e2fsck + resize2fs (run in WSL, or
      native e2fsck.exe/resize2fs.exe/debugfs.exe if they are on PATH). UUID unchanged.
   4. Optional first-boot setup, written into the image with debugfs:
+       - Realtek r8152 driver v2.22.1 (default): the kmod-r8152 build that matches the
+         firmware's exact kernel is picked automatically (from next to this script or from
+         github.com/nayim12/openwrt) and installed offline; replaces the stock driver
        - Wi-Fi on (default): access point on LAN with your SSID / WPA2 password
        - add packages: your own .apk/.ipk files, and/or package names from the
          OpenWrt repository; remove packages (e.g. the stock driver being replaced)
@@ -24,12 +27,14 @@ Usage:
   python owrt_resize_win.py                          (opens a window)
   python owrt_resize_win.py IMAGE [--size 5G] [--add-pkg FILE ...] [--install "a b"]
                             [--remove "x y"] [--ssid NAME] [--wifi-key PASS]
-                            [--country XX] [--no-wifi] [--keep-img] [--no-verify]
+                            [--country XX] [--no-wifi] [--no-r8152] [--keep-img] [--no-verify]
 
 Needs Python 3.8+ and WSL with e2fsprogs (Ubuntu has it by default).
 """
 import argparse
+import glob
 import hashlib
+import json
 import os
 import queue
 import re
@@ -40,6 +45,8 @@ import sys
 import tempfile
 import threading
 import time
+import urllib.error
+import urllib.request
 import zlib
 
 SECTOR = 512
@@ -53,6 +60,11 @@ FB_DIR = "/etc/owrt-firstboot"
 PKG_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+-]*$")
 # installing the first package automatically removes the stock packages it replaces
 REPLACES = {"kmod-r8152": ["kmod-usb-net-rtl8152", "r8152-firmware"]}
+# built-in Realtek r8152 driver: one build per OpenWrt kernel, kept in this GitHub repo
+# (and/or next to this script). Build a new one with r8152/build.sh <release>.
+R8152_REPO = "nayim12/openwrt"
+R8152_TARGET = "bcm27xx/bcm2712"
+KERNEL_DEP_RE = re.compile(rb"(\d+\.\d+\.\d+~[0-9a-f]{32}-r\d+)")
 
 
 class ResizeError(Exception):
@@ -360,6 +372,94 @@ class E2fsprogs:
         return f"{tool} {' '.join(args)}", rc, out
 
 
+# ---------------------------------------------------------------- kernel matching for kmod packages
+
+def apk_kernel_dep(path):
+    """Exact kernel a kmod .apk was built for (e.g. '6.12.112~294a...-r1'), or None if unknown."""
+    try:
+        with open(path, "rb") as f:
+            data = f.read()
+        if data[:4] == b"ADBd":                         # apk v3: 'ADB' + 'd' (deflate)
+            data = zlib.decompressobj(-15).decompress(data[4:])
+        elif data[:2] == b"\x1f\x8b":                   # .ipk (gzip): look in the outer stream
+            data = zlib.decompressobj(31).decompress(data)
+        m = KERNEL_DEP_RE.search(data)
+        return m.group(1).decode() if m else None
+    except (OSError, zlib.error):
+        return None
+
+
+def image_info(e2, work):
+    """Kernel package version, release and target of the OpenWrt rootfs."""
+    info = {"kernel": None, "release": "?", "target": "?"}
+    for src, dst in (("/lib/apk/db/installed", "fb/apkdb"), ("/usr/lib/opkg/status", "fb/opkgdb"),
+                     ("/etc/openwrt_release", "fb/release")):
+        e2.run(work, "debugfs", "-R", f"dump {src} {dst}", "rootfs.ext4")
+    def read(name):
+        try:
+            with open(os.path.join(work, "fb", name), encoding="utf-8", errors="replace") as f:
+                return f.read()
+        except OSError:
+            return ""
+    m = (re.search(r"^P:kernel\nV:(\S+)", read("apkdb"), re.M)
+         or re.search(r"^Package: kernel\nVersion: (\S+)", read("opkgdb"), re.M))
+    if m:
+        info["kernel"] = m.group(1)
+    rel = read("release")
+    for key, var in (("release", "DISTRIB_RELEASE"), ("target", "DISTRIB_TARGET")):
+        m = re.search(rf"^{var}='([^']*)'", rel, re.M)
+        if m:
+            info[key] = m.group(1)
+    return info
+
+
+def _http_get(url, timeout=60):
+    req = urllib.request.Request(url, headers={"User-Agent": "owrt-resize", "Accept": "application/vnd.github+json"})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return r.read()
+
+
+def find_r8152(info, work, search_dirs, log):
+    """Return a kmod-r8152 .apk built for exactly this firmware's kernel."""
+    kernel = info["kernel"]
+    if info["target"] != R8152_TARGET:
+        raise ResizeError(f"The built-in r8152 driver is for Raspberry Pi 5 ({R8152_TARGET}); this firmware is "
+                          f"{info['target']}. Untick the r8152 option (or use --no-r8152).")
+    if not kernel:
+        raise ResizeError("Can't read the firmware's kernel version, so the r8152 driver can't be matched.")
+    kver = kernel.split("~")[0]
+    name_glob = f"kmod-r8152-{kver}.*.apk"
+    for d in search_dirs:                                   # 1. next to the script / the image
+        for p in sorted(glob.glob(os.path.join(d, name_glob)), reverse=True):
+            if apk_kernel_dep(p) == kernel:
+                log(f"r8152 driver: {os.path.basename(p)} (local file, kernel {kernel} OK)")
+                return p
+    try:                                                    # 2. from GitHub
+        items = json.loads(_http_get(f"https://api.github.com/repos/{R8152_REPO}/contents/", 30))
+        cands = sorted((i for i in items if i.get("type") == "file" and i["name"].startswith(f"kmod-r8152-{kver}.")
+                        and i["name"].endswith(".apk")), key=lambda i: i["name"], reverse=True)
+        for i in cands:
+            data = _http_get(i["download_url"])
+            if hashlib.sha1(b"blob %d\0" % len(data) + data).hexdigest() != i["sha"]:
+                raise ResizeError(f"Download of {i['name']} is damaged (checksum mismatch); try again.")
+            os.makedirs(os.path.join(work, "dl"), exist_ok=True)
+            p = os.path.join(work, "dl", i["name"])
+            with open(p, "wb") as f:
+                f.write(data)
+            if apk_kernel_dep(p) == kernel:
+                log(f"r8152 driver: {i['name']} (downloaded from github.com/{R8152_REPO}, "
+                    f"checksum OK, kernel {kernel} OK)")
+                return p
+            log(f"r8152 driver: {i['name']} on GitHub is for kernel {apk_kernel_dep(p)}, not {kernel}")
+    except (urllib.error.URLError, OSError, ValueError) as e:
+        raise ResizeError(f"Can't reach GitHub to get the r8152 driver ({e}).\n"
+                          f"Put a {name_glob} file next to this script, or untick the r8152 option.")
+    raise ResizeError(f"No r8152 driver for OpenWrt {info['release']} (kernel {kernel}) yet.\n"
+                      f"Build it with  r8152/build.sh {info['release']}  and upload the .apk to "
+                      f"github.com/{R8152_REPO} (or put it next to this script), "
+                      f"or untick the r8152 option.")
+
+
 # ---------------------------------------------------------------- first-boot setup (written into rootfs)
 
 def check_custom(c):
@@ -373,6 +473,7 @@ def check_custom(c):
             raise ResizeError(f"Package file not found: {p}")
         if not p.lower().endswith((".apk", ".ipk")):
             raise ResizeError(f"Not an .apk/.ipk package: {p}")
+    c["r8152"] = bool(c.get("r8152"))
     c["install"] = pkg_names(c.get("install"))
     c["remove"] = None if c.get("remove") is None else pkg_names(c.get("remove"))
     c["ssid"] = (c.get("ssid") or "").strip()
@@ -385,27 +486,47 @@ def check_custom(c):
             raise ResizeError("Wi-Fi password must be 8-63 characters (or empty for an open network)")
         if c["country"] and not re.fullmatch(r"[A-Z]{2}", c["country"]):
             raise ResizeError("Country must be a 2-letter code like US, GB, DE, SE, BD")
-    if not (c.get("wifi") or c["pkgs"] or c["install"] or c["remove"]):
+    if not (c.get("wifi") or c["pkgs"] or c["r8152"] or c["install"] or c["remove"]):
         return None
     return c
 
 
-def write_firstboot(e2, work, c, log):
+def write_firstboot(e2, work, c, log, search_dirs=()):
     stage = os.path.join(work, "fb")
     os.makedirs(os.path.join(stage, "pkgs"))
 
-    # which package manager does the image use?
+    # which package manager, kernel, release and target does the image have?
     _, _, out = e2.run(work, "debugfs", "-R", "stat /lib/apk/db/installed", "rootfs.ext4")
     pm = "apk" if "Inode:" in out else "opkg"
-    want = ".apk" if pm == "apk" else ".ipk"
+    info = image_info(e2, work)
+    log(f"Firmware: OpenWrt {info['release']} {info['target']}, kernel {info['kernel']}, package manager {pm}")
+
+    # kernel modules must be built for exactly this kernel
+    pkgs, want_r8152 = [], c["r8152"]
     for p in c["pkgs"]:
+        base, dep = os.path.basename(p), apk_kernel_dep(p)
+        if dep and info["kernel"] and dep != info["kernel"]:
+            if base.startswith("kmod-r8152-"):
+                log(f"{base} is for kernel {dep}, not {info['kernel']}: using the matching r8152 build instead")
+                want_r8152 = True
+                continue
+            raise ResizeError(f"{base} is built for kernel {dep}, but this firmware has kernel "
+                              f"{info['kernel']}. A kernel module only loads on its own kernel.")
+        if base.startswith("kmod-r8152-"):
+            want_r8152 = False                   # a matching r8152 file was given: use it
+        pkgs.append(p)
+    if want_r8152:
+        pkgs.append(find_r8152(info, work, search_dirs, log))
+
+    want = ".apk" if pm == "apk" else ".ipk"
+    for p in pkgs:
         if not p.lower().endswith(want):
             raise ResizeError(f"This OpenWrt uses {pm}, so packages must be {want} files: {os.path.basename(p)}")
 
     remove = c["remove"]
     if remove is None:                       # not given: remove what the added packages replace
         remove = []
-        for p in c["pkgs"]:
+        for p in pkgs:
             for prefix, old in REPLACES.items():
                 if os.path.basename(p).startswith(prefix + "-"):
                     remove += [o for o in old if o not in remove]
@@ -413,7 +534,7 @@ def write_firstboot(e2, work, c, log):
             log(f"Will replace the stock package(s): {' '.join(remove)}")
 
     files = []
-    for p in c["pkgs"]:
+    for p in pkgs:
         safe = re.sub(r"[^A-Za-z0-9._+-]", "_", os.path.basename(p))
         shutil.copyfile(p, os.path.join(stage, "pkgs", safe))
         files.append(safe)
@@ -461,7 +582,6 @@ def write_firstboot(e2, work, c, log):
     if "Fast link dest" not in ls2 and "Type: symlink" not in ls2 or "Mode:  0755" not in ls3:
         raise ResizeError(f"First-boot script was not installed correctly:\n{ls2}\n{ls3}")
 
-    log(f"Package manager in image: {pm}")
     if c.get("wifi"):
         log(f"Wi-Fi at first boot: ON, SSID '{c['ssid']}', "
             + ("WPA2 password set" if c["key"] else "OPEN network (no password!)")
@@ -475,6 +595,7 @@ def write_firstboot(e2, work, c, log):
     if remove:
         log(f"Remove package: {' '.join(remove)}")
     log(f"Written: /etc/init.d/owrt-firstboot (+ /etc/rc.d/S99owrt-firstboot), {FB_DIR}/")
+    return files
 
 
 # ---------------------------------------------------------------- main job
@@ -589,9 +710,12 @@ def resize_image(src, target, keep_img=False, verify=True, log=print, custom=Non
         e2run((0,), "resize2fs", "rootfs.ext4")
         e2run((0, 1, 2), "e2fsck", "-f", "-y", "rootfs.ext4")      # tidy up after resize2fs
 
+        added = []
         if custom:
             hr("FIRST-BOOT SETUP (packages / Wi-Fi)")
-            write_firstboot(e2, work, custom, log)
+            here = os.path.dirname(os.path.abspath(__file__))
+            added = write_firstboot(e2, work, custom, log,
+                                    search_dirs=[here, os.path.dirname(src), os.getcwd()])
 
         e2run((0,), "e2fsck", "-f", "-n", "rootfs.ext4")           # must now be clean
 
@@ -713,7 +837,7 @@ def resize_image(src, target, keep_img=False, verify=True, log=print, custom=Non
     if custom:
         log("On first boot the Pi applies the setup above; see /root/owrt-firstboot.log"
             + (" (it reboots once after changing kernel modules)." if any(
-                os.path.basename(p).startswith("kmod-") for p in custom["pkgs"]) else "."))
+                n.startswith("kmod-") for n in added) else "."))
     return out_gz
 
 
@@ -771,6 +895,9 @@ def gui():
     ttk.Entry(pk, textvariable=v_install).grid(row=3, column=0, columnspan=2, sticky="we")
     ttk.Label(pk, text="Remove packages (names), e.g. a stock package being replaced:").grid(row=4, column=0, sticky="w", pady=(6, 0))
     ttk.Entry(pk, textvariable=v_remove).grid(row=5, column=0, columnspan=2, sticky="we")
+    v_r8152 = tk.BooleanVar(value=True)
+    ttk.Checkbutton(pk, variable=v_r8152, text="Add Realtek r8152 driver v2.22.1 (RTL8152/8153/8156/8157 USB Ethernet), "
+                    "matched to this firmware automatically").grid(row=6, column=0, columnspan=2, sticky="w", pady=(6, 0))
     pk.columnconfigure(0, weight=1)
 
     # --- wifi
@@ -791,8 +918,8 @@ def gui():
     txt.pack(fill="both", expand=True, padx=8, pady=(4, 8))
 
     def start():
-        custom = {"pkgs": list(lst.get(0, "end")), "install": v_install.get(),
-                  "remove": v_remove.get(), "wifi": v_wifi.get(), "ssid": v_ssid.get(),
+        custom = {"pkgs": list(lst.get(0, "end")), "install": v_install.get(), "r8152": v_r8152.get(),
+                  "remove": v_remove.get().strip() or None, "wifi": v_wifi.get(), "ssid": v_ssid.get(),
                   "key": v_key.get(), "country": v_cc.get()}
         try:
             if not os.path.isfile(v_in.get()):
@@ -847,6 +974,8 @@ def main():
                     help=".apk/.ipk file to install on first boot (repeat for more)")
     ap.add_argument("--install", default="", metavar="NAMES", help="package names to install from the internet on first boot")
     ap.add_argument("--remove", default=None, metavar="NAMES", help="package names to remove on first boot")
+    ap.add_argument("--no-r8152", action="store_true",
+                    help="don't add the Realtek r8152 driver (added by default, matched to the firmware's kernel)")
     ap.add_argument("--no-wifi", action="store_true", help="leave Wi-Fi off (OpenWrt default)")
     ap.add_argument("--ssid", default="OpenWrt", help="Wi-Fi name (default OpenWrt)")
     ap.add_argument("--wifi-key", default="", help="Wi-Fi WPA2 password (8-63 chars); empty = open network")
@@ -855,6 +984,7 @@ def main():
     ap.add_argument("--no-verify", action="store_true", help="skip the final check")
     a = ap.parse_args()
     custom = {"pkgs": a.add_pkg, "install": a.install, "remove": a.remove, "wifi": not a.no_wifi,
+              "r8152": not a.no_r8152,
               "ssid": a.ssid, "key": a.wifi_key, "country": a.country}
     try:
         resize_image(a.image, parse_size(a.size), a.keep_img, not a.no_verify, custom=custom)

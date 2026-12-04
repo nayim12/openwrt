@@ -23,6 +23,11 @@ Optional first-boot setup (done once by the Pi, no internet needed, log in /root
 - Wi-Fi ON by default (access point on LAN) with your SSID, WPA2 password and country
 - add packages: your own .apk/.ipk files and/or names from the internet (names need internet)
 - remove packages (adding kmod-r8152 removes the stock kmod-usb-net-rtl8152 automatically)
+- restore from your router backup (.tar.gz from LuCI > System > Backup): ONLY the LAN and WAN
+  interfaces (with their bridge ports) and the Wi-Fi config are applied; the restored interfaces
+  are added to the firewall lan/wan zones. Everything else (VPNs, extra interfaces, firewall
+  rules, packages) stays stock. The backup's Wi-Fi replaces the Wi-Fi options above.
+  Keep your backup private: it holds your WAN and Wi-Fi passwords.
 
 Needs: Windows with Python 3.8+ and WSL (Ubuntu): wsl --install
 
@@ -34,6 +39,7 @@ Or command line, e.g. 25.12.6 image + Wi-Fi (r8152 driver is added automatically
 python owrt_resize_win.py openwrt-25.12.6-bcm27xx-bcm2712-rpi-5-ext4-sysupgrade.img.gz --ssid MyWifi --wifi-key MyPassword --country SE
 
 Other options: --size 8G  --add-pkg file.apk  --install "pkg1 pkg2"  --remove "pkg"  --no-r8152  --no-wifi  --keep-img
+               --restore-backup backup-OpenWrt-xxx.tar.gz
 Only ext4 images can be grown (not squashfs).
 
 Next OpenWrt release (new kernel): build the driver for it and upload the .apk to this repo,

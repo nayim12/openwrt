@@ -329,11 +329,13 @@ class E2fsprogs:
     SH = 'PATH="$PATH:/usr/sbin:/sbin"; exec "$0" "$@"'
 
     def __init__(self):
-        if all(shutil.which(t) for t in self.TOOLS):
+        search = os.environ.get("PATH", "") + ("" if os.name == "nt" else ":/usr/sbin:/sbin")
+        self.exe = {t: shutil.which(t, path=search) for t in self.TOOLS}
+        if all(self.exe.values()):
             self.mode = "native"
             return
         if os.name != "nt":
-            raise ResizeError("Install e2fsprogs (e2fsck, resize2fs, debugfs)")
+            raise ResizeError("Install e2fsprogs:  sudo apt install e2fsprogs")
         if not shutil.which("wsl"):
             raise ResizeError("Need WSL (run: wsl --install) or e2fsprogs .exe tools on PATH")
         self.mode = "wsl"
@@ -343,7 +345,7 @@ class E2fsprogs:
 
     def _cmd(self, tool, *args, cwd=None):
         if self.mode == "native":
-            return [tool, *args]
+            return [self.exe[tool], *args]
         return ["wsl", *(["--cd", cwd] if cwd else []), "-e", "sh", "-c", self.SH, tool, *args]
 
     @staticmethod
